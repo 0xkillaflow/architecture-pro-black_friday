@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import time
@@ -13,7 +12,6 @@ from fastapi_cache.decorator import cache
 from logmiddleware import RouterLoggingMiddleware, logging_config
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from pydantic.functional_validators import BeforeValidator
-from pymongo import errors
 from redis import asyncio as aioredis
 from typing_extensions import Annotated
 
@@ -87,23 +85,33 @@ async def root():
         collections[collection_name] = {
             "documents_count": await collection.count_documents({})
         }
-    try:
-        replica_status = await client.admin.command("replSetGetStatus")
-        replica_status = json.dumps(replica_status, indent=2, default=str)
-    except errors.OperationFailure:
-        replica_status = "No Replicas"
-
     topology_description = client.topology_description
     read_preference = client.client_options.read_preference
     topology_type = topology_description.topology_type_name
     replicaset_name = topology_description.replica_set_name
 
     shards = None
+    shard_members_count = None
     if topology_type == "Sharded":
         shards_list = await client.admin.command("listShards")
-        shards = {}
-        for shard in shards_list.get("shards", {}):
-            shards[shard["_id"]] = shard["host"]
+        shards = {shard["_id"]: shard["host"] for shard in shards_list["shards"]}
+        shard_members_count = {
+            name: len(host.split("/", 1)[-1].split(","))
+            for name, host in shards.items()
+        }
+        namespaces = [f"{db.name}.{name}" for name in collections]
+        distribution = client.admin.aggregate(
+            [{"$shardedDataDistribution": {}}, {"$match": {"ns": {"$in": namespaces}}}]
+        )
+        async for entry in distribution:
+            name = entry["ns"].split(".", 1)[1]
+            owned = {
+                shard["shardName"]: shard["numOwnedDocuments"]
+                for shard in entry["shards"]
+            }
+            collections[name]["documents_by_shard"] = {
+                shard: owned.get(shard, 0) for shard in shards
+            }
 
     cache_enabled = False
     if REDIS_URL:
@@ -117,10 +125,12 @@ async def root():
         "mongo_nodes": client.nodes,
         "mongo_primary_host": client.primary,
         "mongo_secondary_hosts": client.secondaries,
+        "mongo_address": client.address,
         "mongo_is_primary": client.is_primary,
         "mongo_is_mongos": client.is_mongos,
         "collections": collections,
         "shards": shards,
+        "shard_members_count": shard_members_count,
         "cache_enabled": cache_enabled,
         "status": "OK",
     }

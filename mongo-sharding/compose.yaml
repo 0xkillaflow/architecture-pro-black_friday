@@ -1,0 +1,58 @@
+name: mongo-sharding
+
+services:
+  configSrv:
+    image: mongo:8.0
+    command: [mongod, --configsvr, --replSet, configRS, --bind_ip_all, --port, "27019", --wiredTigerCacheSizeGB, "0.25"]
+    volumes:
+      - config-data:/data/configdb
+
+  mongos:
+    image: mongo:8.0
+    command: [mongos, --configdb, configRS/configSrv:27019, --bind_ip_all, --port, "27017"]
+    depends_on:
+      - configSrv
+    restart: on-failure
+
+  shard1:
+    image: mongo:8.0
+    command: [mongod, --shardsvr, --replSet, shard1, --bind_ip_all, --port, "27018", --wiredTigerCacheSizeGB, "0.25"]
+    volumes:
+      - shard1-data:/data/db
+
+  shard2:
+    image: mongo:8.0
+    command: [mongod, --shardsvr, --replSet, shard2, --bind_ip_all, --port, "27018", --wiredTigerCacheSizeGB, "0.25"]
+    volumes:
+      - shard2-data:/data/db
+
+  mongo-init:
+    image: mongo:8.0
+    entrypoint: [mongosh, --nodb, --quiet, --file, /mongo-init.js]
+    environment:
+      SHARD_REPLICAS: "1"
+    volumes:
+      - ../scripts/mongo-sharding-init.js:/mongo-init.js:ro
+    depends_on:
+      - mongos
+      - shard1
+      - shard2
+
+  pymongo-api:
+    image: kazhem/pymongo_api:1.0.0
+    platform: linux/amd64
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+    ports:
+      - "8080:8080"
+    environment:
+      MONGODB_URL: mongodb://mongos:27017
+      MONGODB_DATABASE_NAME: somedb
+    volumes:
+      - ../api_app/app.py:/app/app.py:ro
+
+volumes:
+  config-data:
+  shard1-data:
+  shard2-data:
